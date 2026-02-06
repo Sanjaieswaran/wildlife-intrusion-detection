@@ -1,0 +1,19 @@
+Feature Category,Feature,Implementation_Status,Complexity
+Detection & Recognition,YOLOv8 Object Detection,Complete,High
+Detection & Recognition,Species Classification,Complete,Medium
+Detection & Recognition,ROI-based Monitoring,Complete,Medium
+Detection & Recognition,Real-time Processing,Complete,High
+Alert System,Telegram Bot Alerts,Complete,Medium
+Alert System,Email Notifications,Complete,Low
+Alert System,SMS via Twilio,Complete,Medium
+Alert System,Desktop Notifications,Complete,Low
+Alert System,Risk-based Alert Levels,Complete,Low
+Data Management,SQLite Database Storage,Complete,Medium
+Data Management,Detection History Tracking,Complete,Low
+Data Management,Automated Data Cleanup,Complete,Low
+User Interface,Web Dashboard,Complete,High
+User Interface,Real-time Charts,Complete,Medium
+User Interface,Detection Visualization,Complete,Medium
+System Integration,Multi-threaded Processing,Complete,Medium
+System Integration,Configuration Management,Complete,Low
+System Integration,Logging & Monitoring,Complete,Low

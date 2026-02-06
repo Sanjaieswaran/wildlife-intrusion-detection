@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>{% block title %}Wildlife Detection System{% endblock %}</title>
+    <style>
+        body { font-family: Arial, sans-serif; margin: 0; background: #f0f2f5; color: #333; }
+        .navbar { background-color: #333; overflow: hidden; box-shadow: 0 2px 4px rgba(0,0,0,0.1); }
+        .navbar a { float: left; display: block; color: white; text-align: center; padding: 14px 20px; text-decoration: none; }
+        .navbar a:hover { background-color: #575757; }
+        .content { padding: 20px; }
+    </style>
+</head>
+<body>
+<div class="navbar">
+  <a href="{{ url_for('monitoring') }}">👁️ Monitoring</a>
+  <a href="{{ url_for('data') }}">📊 Data</a>
+  <a href="{{ url_for('chatbot_page') }}">🤖 Chatbot</a>
+</div>
+<div class="content">
+  {% block content %}{% endblock %}
+</div>
+</body>
+</html>

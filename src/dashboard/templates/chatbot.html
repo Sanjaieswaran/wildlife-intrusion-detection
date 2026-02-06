@@ -1,0 +1,56 @@
+{% extends "base.html" %}
+{% block title %}Guide Chatbot{% endblock %}
+{% block content %}
+    <style>
+        h1 { text-align: center; }
+        #chat-container { max-width: 700px; margin: auto; border: 1px solid #ccc; border-radius: 10px; padding: 20px; background: white; box-shadow: 0 0 10px rgba(0,0,0,0.1); }
+        #chat-box { height: 400px; overflow-y: auto; border-bottom: 1px solid #ccc; padding: 10px; margin-bottom: 10px; display: flex; flex-direction: column; }
+        .message { max-width: 80%; padding: 10px 15px; border-radius: 15px; margin-bottom: 10px; line-height: 1.4; white-space: pre-wrap; }
+        .user-msg { background-color: #007bff; color: white; align-self: flex-end; }
+        .bot-msg { background-color: #f1f1f1; color: black; align-self: flex-start; }
+        #chat-input { display: flex; }
+        #user-input { flex-grow: 1; padding: 10px; border: 1px solid #ccc; border-radius: 5px; }
+        #send-btn { padding: 10px 20px; margin-left: 10px; background-color: #007bff; color: white; border: none; cursor: pointer; border-radius: 5px; }
+    </style>
+    <div id="chat-container">
+        <h1>Guide Chatbot </h1>
+        <div id="chat-box">
+            <div class="message bot-msg">Hello! Ask me about the detection history. Try 'help' to see what I can do.</div>
+        </div>
+        <div id="chat-input">
+            <input type="text" id="user-input" placeholder="Type your message..." autocomplete="off">
+            <button id="send-btn">Send</button>
+        </div>
+    </div>
+    <script>
+        const chatBox = document.getElementById('chat-box');
+        const userInput = document.getElementById('user-input');
+        const sendBtn = document.getElementById('send-btn');
+        async function sendMessage() {
+            const messageText = userInput.value.trim();
+            if (messageText === '') return;
+            appendMessage(messageText, 'user-msg');
+            userInput.value = '';
+            try {
+                const response = await fetch('/ask_chatbot', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ message: messageText })
+                });
+                const data = await response.json();
+                appendMessage(data.response, 'bot-msg');
+            } catch (error) {
+                appendMessage('Sorry, something went wrong.', 'bot-msg');
+            }
+        }
+        function appendMessage(text, className) {
+            const msgDiv = document.createElement('div');
+            msgDiv.classList.add('message', className);
+            msgDiv.textContent = text;
+            chatBox.appendChild(msgDiv);
+            chatBox.scrollTop = chatBox.scrollHeight;
+        }
+        sendBtn.addEventListener('click', sendMessage);
+        userInput.addEventListener('keypress', (e) => { if (e.key === 'Enter') sendMessage(); });
+    </script>
+{% endblock %}

@@ -1,0 +1,82 @@
+
+
+model:
+  name: "yolov8n.pt"  
+  confidence_threshold: 0.5
+  iou_threshold: 0.45
+  
+  classes_of_interest: [0, 15, 16, 17, 18, 19, 20, 21, 22, 23] 
+
+wildlife_classes:
+  high_risk: ["elephant", "bear", "tiger", "leopard", "buffalo", "rhino"]
+  medium_risk: ["deer", "wild_boar", "monkey", "wolf"]
+  low_risk: ["rabbit", "fox", "bird"]
+
+
+camera:
+  source: 0  
+  fps: 30
+  resolution:
+    width: 1280
+    height: 720
+
+
+roi:
+  enabled: true
+  coordinates: []  
+  draw_roi: true
+  roi_color: [0, 255, 0] # Green
+  sub_zones:
+    - name: "North Zone"
+      polygon: [[10, 10], [1270, 10], [1270, 360], [10, 360]]
+    - name: "South Zone"
+      polygon: [[10, 361], [1270, 361], [1270, 710], [10, 710]]
+
+
+alerts:
+  enabled: true
+  methods: ["telegram", "desktop","mobile_app"] # "cell_broadcast",
+  cooldown_seconds: 60 
+
+  telegram:
+    bot_token: "YOUR_TELEGRAM_BOT_TOKEN"
+    chat_id: "YOUR_TELEGRAM_CHAT_ID"
+
+  email:
+    smtp_server: "smtp.gmail.com"
+    smtp_port: 587
+    sender_email: "your_email@example.com"
+    sender_password: "YOUR_APP_PASSWORD"
+    recipient_emails: ["recipient@example.com"]
+
+  twilio:
+    account_sid: "YOUR_TWILIO_SID"
+    auth_token: "YOUR_TWILIO_TOKEN"
+    from_number: "+1234567890"
+    to_numbers: ["+1987654321"]
+
+  cell_broadcast:
+    enabled: true
+    gateway_url: "https://example.gov/api/cap-alerts" 
+    sender_id: "WILDLIFE_DEPT_COIMBATORE"
+    monitoring_zone_gps: "11.0168,76.9558" 
+    broadcast_radius_km: 5.0
+
+
+database:
+  path: "./data/wildlife_detections.db"
+
+dashboard:
+  host: "0.0.0.0" 
+  port: 5000
+  debug: false
+
+
+logging:
+  level: "INFO"
+  file: "./logs/wildlife_detection.log"
+
+storage:
+  save_images: true
+  image_format: "jpg"
+  path: "./src/dashboard/static/detections" #./static/detections/

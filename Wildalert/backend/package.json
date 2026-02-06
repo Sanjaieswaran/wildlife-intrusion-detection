@@ -1,0 +1,14 @@
+{
+  "name": "wildlife-alert-backend",
+  "version": "1.0.0",
+  "description": "Backend for the Wildlife Intrusion Detection System",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "body-parser": "^2.2.1",
+    "express": "^5.2.1",
+    "mongoose": "^9.0.1"
+  }
+}

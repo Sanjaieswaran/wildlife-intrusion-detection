@@ -1,0 +1,16 @@
+Component,Description,Priority,Lines_of_Code
+main.py,Main application entry point with system orchestration,Critical,250
+config.yaml,YAML configuration file for all system settings,Critical,80
+requirements.txt,Python package dependencies for the project,Critical,30
+src/detection/wildlife_detector.py,YOLOv8-based wildlife detection with ROI support,Critical,200
+src/alerts/alert_manager.py,"Multi-channel alert system (Telegram, Email, SMS, Desktop)",High,280
+src/dashboard/app.py,Flask web dashboard for monitoring and visualization,High,180
+src/utils/database_manager.py,SQLite database manager for detection storage,High,150
+src/utils/roi_selector.py,Interactive ROI selection utility,Medium,120
+src/preprocessing/data_loader.py,Data loading utilities for training datasets,Medium,80
+src/preprocessing/augmentation.py,Image augmentation pipeline for model training,Medium,60
+notebooks/training_notebook.ipynb,Jupyter notebook for model training and evaluation,Low,200
+tests/test_detection.py,Unit tests for detection functionality,Low,100
+docs/README.md,Project documentation and usage guide,High,100
+docs/SETUP.md,Installation and setup instructions,High,80
+docs/API.md,API documentation for dashboard endpoints,Medium,60

@@ -1,0 +1,7 @@
+{
+  "name": "Wildlife Intrusion Alert",
+  "description": "An application to alert nearby users about wildlife intrusions and provide AI-generated safety tips for encounters.",
+  "requestFramePermissions": [
+    "geolocation"
+  ]
+}

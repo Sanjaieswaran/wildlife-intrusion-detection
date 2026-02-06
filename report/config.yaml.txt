@@ -1,0 +1,1943 @@
+config.yaml
+
+# Wildlife Intrusion Detection System Configuration
+
+# --- Model Configuration ---
+# NOTE: Only one 'model' block should be active. The second one is commented out.
+model:
+  name: "yolov8n.pt"  # Standard COCO model
+  confidence_threshold: 0.5
+  iou_threshold: 0.45
+  # Person, cat, dog, horse, sheep, cow, elephant, bear, zebra, giraffe
+  classes_of_interest: [0, 15, 16, 17, 18, 19, 20, 21, 22, 23] 
+
+# model:
+#   name: "yolov8n-oiv7.pt"  # Open Images V7 trained model
+#   confidence_threshold: 0.5
+#   iou_threshold: 0.45
+#   classes_of_interest: [0, 1, 2, 15, 16, 17, 18, 19, 20, 21, 22, 23]
+
+# --- Wildlife Species Risk Levels ---
+wildlife_classes:
+  high_risk: ["elephant", "bear", "tiger", "leopard", "buffalo", "rhino"]
+  medium_risk: ["deer", "wild_boar", "monkey", "wolf"]
+  low_risk: ["rabbit", "fox", "bird"]
+
+# --- Camera/Video Configuration ---
+camera:
+  source: 0  # 0 for webcam, or path to video file, or RTSP URL
+  fps: 30
+  resolution:
+    width: 1280
+    height: 720
+
+# --- Region of Interest (ROI) Configuration ---
+roi:
+  enabled: true
+  coordinates: []  # Leave empty to select on first run. This will be auto-filled.
+  draw_roi: true
+  roi_color: [0, 255, 0] # Green
+  sub_zones:
+    - name: "North Zone"
+      polygon: [[10, 10], [1270, 10], [1270, 360], [10, 360]]
+    - name: "South Zone"
+      polygon: [[10, 361], [1270, 361], [1270, 710], [10, 710]]
+
+# --- Alert Configuration (Corrected and Merged) ---
+alerts:
+  enabled: true
+  methods: ["telegram", "desktop", "cell_broadcast"]
+  cooldown_seconds: 60 # Cooldown between alerts for the same species
+
+  telegram:
+    bot_token: "8334967500:AAHzx9Gzyq8XZKR9NUzvzjzx_eUKjDHcgH8"
+    chat_id: "5606694783"
+
+  email:
+    smtp_server: "smtp.gmail.com"
+    smtp_port: 587
+    sender_email: "eswar48ccet@gmail.com"
+    sender_password: "sanjai48"
+    recipient_emails: ["sanjai6021@example.com"]
+
+  twilio:
+    account_sid: "YOUR_TWILIO_SID"
+    auth_token: "YOUR_TWILIO_TOKEN"
+    from_number: "+1234567890"
+    to_numbers: ["+1987654321"]
+
+  cell_broadcast:
+    enabled: true
+    gateway_url: "https://example.gov/api/cap-alerts" 
+    sender_id: "WILDLIFE_DEPT_COIMBATORE"
+    monitoring_zone_gps: "11.0168,76.9558" 
+    broadcast_radius_km: 5.0
+
+# --- Database and Dashboard ---
+database:
+  path: "./data/wildlife_detections.db"
+
+dashboard:
+  host: "0.0.0.0" # Use 0.0.0.0 to access from other devices on your network
+  port: 5000
+  debug: false
+
+# --- Logging and Storage ---
+logging:
+  level: "INFO"
+  file: "./logs/wildlife_detection.log"
+
+storage:
+  save_images: true
+  image_format: "jpg"
+  path: "./static/detections/"
+
+main.py
+import sys
+import os
+from flask_socketio import SocketIO
+
+# --- Environment and Dependency Check ---
+def check_environment():
+    """
+    Checks if the script is running in a virtual environment and if dependencies are installed.
+    """
+    # Check 1: Virtual Environment
+    if not (hasattr(sys, 'real_prefix') or (hasattr(sys, 'base_prefix') and sys.base_prefix != sys.prefix)):
+        print("ERROR: This script is not running in a virtual environment.", file=sys.stderr)
+        print("Please create and activate a virtual environment before running.", file=sys.stderr)
+        sys.exit(1)
+
+    # Check 2: Dependencies
+    try:
+        # Try importing a key dependency that is likely to be missing.
+        from flask_socketio import SocketIO
+    except ImportError:
+        print("ERROR: Required Python packages are not installed.", file=sys.stderr)
+        print("Please install the dependencies by running:", file=sys.stderr)
+        print("pip install -r requirements.txt", file=sys.stderr)
+        sys.exit(1)
+
+check_environment()
+# --- End of Check ---
+
+import cv2
+import yaml
+import logging
+import argparse
+from pathlib import Path
+from src.detection.wildlife_detector import WildlifeDetector
+from src.alerts.alert_manager import AlertManager
+from src.dashboard.app import create_dashboard_app
+from src.utils.database_manager import DatabaseManager
+from src.utils.roi_selector import ROISelector
+import threading
+import queue
+import time
+from datetime import datetime
+
+def setup_logging(config):
+    """Setup logging configuration."""
+    log_level = getattr(logging, config['logging']['level'].upper())
+    logging.basicConfig(
+        level=log_level,
+        format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+        handlers=[
+            logging.FileHandler(config['logging']['file']),
+            logging.StreamHandler()
+        ]
+    )
+    return logging.getLogger(__name__)
+
+def load_config(config_path="config.yaml"):
+    """Load configuration from YAML file."""
+    with open(config_path, 'r') as file:
+        return yaml.safe_load(file)
+
+class WildlifeDetectionSystem:
+    """Main Wildlife Detection System Controller."""
+    
+    def __init__(self, config_path="config.yaml", socketio=None):
+        self.config = load_config(config_path)
+        self.logger = setup_logging(self.config)
+        
+        # Initialize components
+        self.detector = WildlifeDetector(self.config)
+        self.alert_manager = AlertManager(self.config, socketio=socketio)
+        self.db_manager = DatabaseManager(self.config)
+        self.roi_selector = ROISelector()
+        
+        # Control flags and data sharing for web stream
+        self.running = False
+        self.detection_queue = queue.Queue()
+        self.latest_processed_frame = None
+        self.frame_lock = threading.Lock()
+        
+        self.logger.info("Wildlife Detection System initialized successfully")
+    def setup_roi(self, frame):
+        """Setup Region of Interest interactively."""
+        self.logger.info("Setting up Region of Interest (ROI)")
+        if self.config['roi']['enabled'] and not self.config['roi']['coordinates']:
+            roi_coords = self.roi_selector.select_roi(frame)
+            self.config['roi']['coordinates'] = roi_coords
+            self.logger.info(f"ROI coordinates set: {roi_coords}")
+        return self.config['roi']['coordinates']
+    
+
+    def process_detection_queue(self):
+        """Process detection results in a separate thread."""
+        while self.running:
+            try:
+                detection_data = self.detection_queue.get(timeout=1)
+                if detection_data:
+                    self.db_manager.save_detection(detection_data)
+                    if detection_data['alert_required']:
+                        self.alert_manager.send_alert(detection_data)
+            except queue.Empty:
+                continue
+            except Exception as e:
+                self.logger.error(f"Error processing detection: {e}")
+    
+    def run_detection(self):
+        """Main detection loop. This is the single source of camera frames."""
+        cap = cv2.VideoCapture(self.config['camera']['source'])
+        if not cap.isOpened():
+            raise RuntimeError(f"Could not open camera source: {self.config['camera']['source']}")
+        
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.config['camera']['resolution']['width'])
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.config['camera']['resolution']['height'])
+        
+        ret, first_frame = cap.read()
+        roi_coords = self.setup_roi(first_frame) if ret and self.config['roi']['enabled'] else None
+        
+        self.logger.info("Starting wildlife detection...")
+        frame_count = 0
+        
+        try:
+            while self.running:
+                ret, frame = cap.read()
+                if not ret:
+                    self.logger.warning("End of video stream or failed to read frame.")
+                    break
+                
+                frame_count += 1
+                detections = self.detector.detect(frame, roi_coords)
+                display_frame = self.detector.draw_detections(frame, detections, roi_coords)#, roi_coords
+                cv2.imshow('Wildlife Detection System', display_frame)
+                
+                # Share the processed frame for the web stream
+                with self.frame_lock:
+                    _, buffer = cv2.imencode('.jpg', display_frame)
+                    self.latest_processed_frame = buffer.tobytes()
+                
+                if detections:
+                    for detection in detections:
+                        now = datetime.now()
+                        image_filename = f"frame_{now.strftime('%Y%m%d_%H%M%S')}_{frame_count}.jpg"
+                        image_path_to_save = f"./static/detections/{image_filename}"
+                        db_image_path = f"detections/{image_filename}"
+                        
+                        detection_data = {
+                            'created_at': now,
+                            'species': detection['class_name'],
+                            'confidence': detection['confidence'],
+                            'alert_required': self.detector.should_alert(detection),
+                            'image_path': db_image_path
+                        }
+                        
+                        if self.config['storage']['save_images']:
+                            Path("./static/detections").mkdir(parents=True, exist_ok=True)
+                            cv2.imwrite(image_path_to_save, display_frame)
+                        
+                        self.detection_queue.put(detection_data)
+                
+                if cv2.waitKey(1) & 0xFF == ord('q'):
+                    self.logger.info("'q' pressed, stopping detection.")
+                    break
+                    
+        finally:
+            self.running = False
+            cap.release()
+            cv2.destroyAllWindows()
+    
+    def start(self):
+        self.running = True
+        processor_thread = threading.Thread(target=self.process_detection_queue, daemon=True)
+        processor_thread.start()
+        
+        self.run_detection() # This is a blocking call
+        
+        self.logger.info("Waiting for processor thread to finish...")
+        processor_thread.join()
+        self.logger.info("Wildlife Detection System stopped")
+
+def run_dashboard(app, socketio, config):
+    """Run the web dashboard in a separate thread."""
+    socketio.run(
+        app,
+        host=config['dashboard']['host'],
+        port=config['dashboard']['port'],
+        debug=config['dashboard']['debug'],
+        use_reloader=False,
+        allow_unsafe_werkzeug=True # Required for eventlet/gevent with debug mode
+    )
+
+def main():
+    """Main entry point."""
+    parser = argparse.ArgumentParser(description='Wildlife Intrusion Detection System')
+    parser.add_argument('--config', '-c', default='config.yaml', help='Path to configuration file')
+    args = parser.parse_args()
+    
+    try:
+        config = load_config(args.config)
+        
+        # Create the Flask app and SocketIO instance first
+        app, socketio = create_dashboard_app(config, None) # System is not yet created
+        
+        # Now, create the system and pass socketio to it
+        system = WildlifeDetectionSystem(args.config, socketio=socketio)
+        
+        # Give the system object to the app (if needed, e.g., for video streaming)
+        # This is a bit of a workaround for the circular dependency.
+        # A better design might use a factory or dependency injection container.
+        app.config['WILDLIFE_SYSTEM'] = system
+
+        dashboard_thread = threading.Thread(target=run_dashboard, args=(app, socketio, config), daemon=True)
+        dashboard_thread.start()
+        
+        system.start()
+            
+    except Exception as e:
+        logging.critical(f"Failed to start system: {e}", exc_info=True)
+        return 1
+    
+    return 0
+
+if __name__ == "__main__":
+    exit(main())
+
+app.py
+from flask import Flask, render_template, jsonify, Response, request
+from flask_socketio import SocketIO, emit
+import sqlite3
+from datetime import datetime, timedelta
+import logging
+import time
+
+def create_dashboard_app(config, system):
+    """Create and configure Flask application."""
+    app = Flask(__name__)
+    socketio = SocketIO(app, cors_allowed_origins="*")
+    
+    logger = logging.getLogger(__name__)
+    db_path = config['database']['path']
+
+    # --- Database Connection ---
+    def get_db_connection():
+        conn = sqlite3.connect(db_path, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    # --- WebSocket Event Emitter ---
+    def send_animal_alert(data):
+        """Function to be called from the detection logic to send an alert."""
+        with app.app_context():
+            socketio.emit('animal_alert', data)
+
+    # Add the function to the system object so it can be called from main.py
+    system.send_animal_alert = send_animal_alert
+
+    # --- Page Routes ---
+    @app.route('/')
+    def monitoring():
+        return render_template('monitoring.html')
+
+    @app.route('/data')
+    def data():
+        return render_template('data.html')
+
+    @app.route('/chatbot')
+    def chatbot_page():
+        return render_template('chatbot.html')
+
+    # --- Test route to trigger an alert ---
+    @app.route('/trigger-alert')
+    def trigger_alert():
+        """Endpoint to test WebSocket alerts."""
+        test_data = {
+            'type': 'animal_detected',
+            'timestamp': datetime.now().isoformat(),
+            'details': 'Test: A wild animal has been spotted on Camera 1.'
+        }
+        send_animal_alert(test_data)
+        return jsonify(success=True, message="Test alert sent.")
+
+    # --- Video Stream Endpoint (Corrected Logic) ---
+    def generate_frames():
+        """Streams the processed frames from the main detection loop in main.py."""
+        while True:
+            time.sleep(0.05) # Yield frames at ~20fps to prevent high CPU usage
+            with system.frame_lock:
+                if system.latest_processed_frame is None:
+                    continue
+                frame_bytes = system.latest_processed_frame
+            yield (b'--frame\r\n'
+                   b'Content-Type: image/jpeg\r\n\r\n' + frame_bytes + b'\r\n')
+
+    @app.route('/video')
+    def video():
+        return Response(generate_frames(), mimetype='multipart/x-mixed-replace; boundary=frame')
+    
+    # --- API Endpoint ---
+    @app.route('/api/stats')
+    def get_stats():
+        try:
+            conn = get_db_connection()
+            total_detections = conn.execute('SELECT COUNT(*) as count FROM detections').fetchone()['count']
+            today = datetime.now().strftime('%Y-%m-%d')
+            today_detections = conn.execute('SELECT COUNT(*) as count FROM detections WHERE DATE(created_at) = ?', (today,)).fetchone()['count']
+            species_stats = conn.execute('SELECT species, COUNT(*) as count, AVG(confidence) as avg_confidence FROM detections GROUP BY species ORDER BY count DESC').fetchall()
+            recent_alerts = conn.execute('SELECT species, confidence, created_at, risk_level, image_path FROM detections WHERE alert_sent = 1 ORDER BY created_at DESC LIMIT 10').fetchall()
+            conn.close()
+            return jsonify({
+                'total_detections': total_detections,
+                'today_detections': today_detections,
+                'species_stats': [dict(row) for row in species_stats],
+                'recent_alerts': [dict(row) for row in recent_alerts]
+            })
+        except Exception as e:
+            logger.error(f"Error getting stats: {e}")
+            return jsonify({'error': str(e)}), 500
+
+    # --- Chatbot Logic: Helper Functions ---
+    def parse_message(message, cursor):
+        intent, entities = None, {}
+        if any(keyword in message for keyword in ['how many', 'count', 'total']):
+            intent = 'get_count'
+        elif any(keyword in message for keyword in ['last', 'latest', 'most recent']):
+            intent = 'get_last_detection'
+        elif any(keyword in message for keyword in ['summary', 'show me', 'list all']):
+            intent = 'get_summary'
+        elif any(keyword in message for keyword in ['most common', 'most frequent', 'peak activity']):
+            intent = 'get_trend'
+        elif any(keyword in message for keyword in ['help', 'what do you do']):
+            intent = 'get_info'
+
+        if 'today' in message: entities['timeframe'] = 'today'
+        elif 'yesterday' in message: entities['timeframe'] = 'yesterday'
+        
+        known_species = [row['species'] for row in cursor.execute("SELECT DISTINCT species FROM detections").fetchall()]
+        for s in known_species:
+            if s in message:
+                entities['species'] = s
+                break
+        return intent, entities
+
+    def handle_get_count(entities, cursor):
+        sql, params, where_clauses = "SELECT COUNT(*) as count FROM detections", [], []
+        if 'species' in entities:
+            where_clauses.append("species = ?")
+            params.append(entities['species'])
+        if entities.get('timeframe') == 'today':
+            where_clauses.append("DATE(created_at) = ?")
+            params.append(datetime.now().strftime('%Y-%m-%d'))
+        elif entities.get('timeframe') == 'yesterday':
+            where_clauses.append("DATE(created_at) = ?")
+            params.append((datetime.now() - timedelta(days=1)).strftime('%Y-%m-%d'))
+        if where_clauses:
+            sql += " WHERE " + " AND ".join(where_clauses)
+        count = cursor.execute(sql, params).fetchone()['count']
+        species_part = f" for '{entities.get('species')}'" if 'species' in entities else ""
+        time_part = f" for {entities.get('timeframe')}" if 'timeframe' in entities else ""
+        return f"I found {count} detections{species_part}{time_part}."
+
+    def handle_get_last_detection(entities, cursor):
+        record = cursor.execute("SELECT species, created_at FROM detections ORDER BY created_at DESC LIMIT 1").fetchone()
+        if record:
+            return f"The last detection was a {record['species']} at {datetime.fromisoformat(record['created_at']).strftime('%I:%M %p, %b %d')}."
+        return "No detections recorded yet."
+
+    def handle_get_summary(entities, cursor):
+        timeframe = entities.get('timeframe', 'today') # Default to today
+        if timeframe == 'today':
+            date_to_check = datetime.now().strftime('%Y-%m-%d')
+        elif timeframe == 'yesterday':
+            date_to_check = (datetime.now() - timedelta(days=1)).strftime('%Y-%m-%d')
+        else:
+            return "I can provide a summary for 'today' or 'yesterday'."
+        records = cursor.execute("SELECT species, created_at FROM detections WHERE DATE(created_at) = ? ORDER BY created_at DESC", (date_to_check,)).fetchall()
+        if not records: return f"There were no detections recorded for {timeframe}."
+        summary_list = [f"- A {row['species']} was seen at {datetime.fromisoformat(row['created_at']).strftime('%I:%M %p')}." for row in records]
+        return f"Here is a summary of detections from {timeframe}:\n" + "\n".join(summary_list)
+
+    def handle_get_trend(entities, cursor, user_message):
+        if "most common" in user_message or "most frequent" in user_message:
+            record = cursor.execute("SELECT species, COUNT(*) as count FROM detections GROUP BY species ORDER BY count DESC LIMIT 1").fetchone()
+            if record: return f"The most frequently detected animal is the '{record['species']}', with {record['count']} sightings."
+            return "Not enough data to determine the most common animal."
+        if "peak activity" in user_message:
+            record = cursor.execute("SELECT strftime('%H', created_at) as hour, COUNT(*) as count FROM detections GROUP BY hour ORDER BY count DESC LIMIT 1").fetchone()
+            if record:
+                hour = int(record['hour'])
+                period, display_hour = ("AM", hour) if hour < 12 else ("PM", hour - 12)
+                display_hour = 12 if display_hour == 0 else display_hour
+                return f"Peak activity is around {display_hour}:00 {period}."
+            return "Not enough data to determine a peak activity time."
+        return "I can find the 'most common' animal or 'peak activity' time."
+
+    # --- Main Chatbot Route ---
+    @app.route('/ask_chatbot', methods=['POST'])
+    def ask_chatbot():
+        user_message = request.json.get('message', '').lower()
+        bot_response = "Sorry, I don't understand. Try asking 'help' to see what I can do."
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        try:
+            intent, entities = parse_message(user_message, cursor)
+            intent_handlers = {
+                'get_count': handle_get_count,
+                'get_last_detection': handle_get_last_detection,
+                'get_summary': handle_get_summary,
+                'get_trend': lambda e, c: handle_get_trend(e, c, user_message)
+            }
+            if intent in intent_handlers:
+                bot_response = intent_handlers[intent](entities, cursor)
+            elif intent == 'get_info':
+                bot_response = "I am a data assistant for the Wildlife Detection System. You can ask me for counts, summaries, and trends from our detection history."
+        except Exception as e:
+            logger.error(f"Chatbot logic failed: {e}")
+            bot_response = "Sorry, I had trouble processing that request."
+        finally:
+            conn.close()
+        return jsonify({'response': bot_response})
+
+    return app, socketio
+
+src/alert/alertmanager.py
+"""
+Alert Manager Module
+===================
+Handles multiple alert channels including Telegram, SMS, desktop notifications,
+and Cell Broadcast (CAP) generation.
+"""
+
+import logging
+import requests
+import asyncio
+from telegram import Bot
+from twilio.rest import Client
+from plyer import notification
+from pathlib import Path
+from datetime import datetime, timezone
+import uuid
+import xml.etree.ElementTree as ET
+
+class AlertManager:
+    """Manages multiple alert channels for wildlife detections."""
+
+    def __init__(self, config, socketio=None):
+        self.config = config
+        self.socketio = socketio
+        self.logger = logging.getLogger(__name__)
+        self.alert_config = config.get('alerts', {})
+
+        self._init_telegram()
+        self._init_twilio()
+
+    def _init_telegram(self):
+        """Initialize Telegram bot if configured."""
+        try:
+            telegram_config = self.alert_config.get('telegram', {})
+            self.telegram_token = telegram_config.get('bot_token')
+            self.telegram_chat_id = telegram_config.get('chat_id')
+            if self.telegram_token and self.telegram_chat_id:
+                self.telegram_bot = Bot(token=self.telegram_token)
+                self.logger.info("Telegram bot initialized successfully")
+            else:
+                self.telegram_bot = None
+        except Exception as e:
+            self.logger.error(f"Failed to initialize Telegram bot: {e}")
+            self.telegram_bot = None
+
+    def _init_twilio(self):
+        """Initialize Twilio client if configured."""
+        try:
+            twilio_config = self.alert_config.get('twilio', {})
+            account_sid = twilio_config.get('account_sid')
+            auth_token = twilio_config.get('auth_token')
+            if account_sid and auth_token:
+                self.twilio_client = Client(account_sid, auth_token)
+                self.twilio_from = twilio_config.get('from_number')
+                self.twilio_to_numbers = twilio_config.get('to_numbers', [])
+                self.logger.info("Twilio client initialized successfully")
+            else:
+                self.twilio_client = None
+        except Exception as e:
+            self.logger.error(f"Failed to initialize Twilio: {e}")
+            self.twilio_client = None
+
+    def send_alert(self, detection_data):
+        """Send alerts through all configured channels."""
+        if not self.alert_config.get('enabled', False):
+            return
+
+        methods = self.alert_config.get('methods', [])
+        risk_level = self._assess_risk_level(detection_data.get('species', 'Unknown'))
+        detection_data['risk_level'] = risk_level
+        alert_message = self._create_alert_message(detection_data)
+
+        for method in methods:
+            try:
+                if method == 'telegram':
+                    self._send_telegram_alert_sync(alert_message, detection_data)
+                elif method == 'sms':
+                    self._send_sms_alert(detection_data)
+                elif method == 'cell_broadcast' and risk_level == 'HIGH':
+                    self._send_cell_broadcast_alert(detection_data)
+                elif method == 'desktop':
+                    self._send_desktop_alert(detection_data)
+                elif method == 'mobile_app':
+                    self._send_mobile_app_alert(detection_data)
+            except Exception as e:
+                self.logger.error(f"Failed to send {method} alert: {e}")
+
+    def _create_alert_message(self, detection_data):
+        """Create a formatted text message for standard alerts."""
+        species = detection_data.get('species', 'Unknown')
+        confidence = detection_data.get('confidence', 0)
+        timestamp_obj = detection_data.get('created_at', datetime.now())
+        timestamp_str = timestamp_obj.strftime('%Y-%m-%d %H:%M:%S')
+        risk_level = detection_data.get('risk_level', 'Unknown')
+        emoji = {'HIGH': '🚨', 'MEDIUM': '⚠️', 'LOW': '🟡'}.get(risk_level, '❓')
+        
+        return (
+            f"{emoji} WILDLIFE DETECTION ALERT {emoji}\n\n"
+            f"🐾 Species: {species}\n"
+            f"📊 Confidence: {confidence*100:.1f}%\n"
+            f"⏰ Time: {timestamp_str}\n"
+            f"🎯 Risk Level: {risk_level}\n"
+            f"📍 Location: {self.config.get('site_name', 'Monitoring Zone')}"
+        )
+
+    def _assess_risk_level(self, species):
+        """Assess risk level based on species defined in config."""
+        species_lower = species.lower()
+        high_risk = [s.lower() for s in self.config['wildlife_classes']['high_risk']]
+        medium_risk = [s.lower() for s in self.config['wildlife_classes']['medium_risk']]
+        if species_lower in high_risk: return 'HIGH'
+        if species_lower in medium_risk: return 'MEDIUM'
+        return 'LOW'
+
+    def _generate_cap_alert(self, detection_data):
+        """Generates an XML payload in the Common Alerting Protocol (CAP) v1.2 format."""
+        cb_config = self.alert_config.get('cell_broadcast', {})
+        alert_id = str(uuid.uuid4())
+        sender = cb_config.get('sender_id', 'UNKNOWN_SENDER')
+        sent_time = datetime.now(timezone.utc).isoformat(timespec='seconds').replace('+00:00', 'Z')
+        species = detection_data.get('species', 'animal')
+        risk_level = detection_data.get('risk_level', 'Unknown')
+        
+        urgency, severity, certainty = "Immediate", "Severe" if risk_level == 'HIGH' else "Moderate", "Observed"
+
+        alert = ET.Element('alert', xmlns="urn:oasis:names:tc:emergency:cap:1.2")
+        ET.SubElement(alert, "identifier").text = alert_id
+        ET.SubElement(alert, "sender").text = sender
+        ET.SubElement(alert, "sent").text = sent_time
+        ET.SubElement(alert, "status").text = "Actual"
+        ET.SubElement(alert, "msgType").text = "Alert"
+        ET.SubElement(alert, "scope").text = "Public"
+        info = ET.SubElement(alert, "info")
+        ET.SubElement(info, "category").text = "Security"
+        ET.SubElement(info, "event").text = "Wildlife Intrusion"
+        ET.SubElement(info, "urgency").text = urgency
+        ET.SubElement(info, "severity").text = severity
+        ET.SubElement(info, "certainty").text = certainty
+        ET.SubElement(info, "headline").text = f"WILDLIFE ALERT: {species.upper()} SIGHTING"
+        ET.SubElement(info, "description").text = f"A high-risk {species} has been detected in your vicinity. Please stay indoors and avoid travel until further notice."
+        area = ET.SubElement(info, "area")
+        ET.SubElement(area, "areaDesc").text = f"Area around {self.config.get('site_name', 'the monitoring zone')}"
+        ET.SubElement(area, "circle").text = f"{cb_config.get('monitoring_zone_gps')} {cb_config.get('broadcast_radius_km')}"
+        
+        ET.indent(alert, space="\t", level=0)
+        return ET.tostring(alert, encoding='unicode')
+
+    def _send_cell_broadcast_alert(self, detection_data):
+        """Generates and 'sends' a CAP alert to a mock government gateway."""
+        self.logger.info("High-risk detection. Preparing Cell Broadcast (CAP) alert...")
+        cap_xml = self._generate_cap_alert(detection_data)
+        gateway_url = self.alert_config.get('cell_broadcast', {}).get('gateway_url')
+        if not gateway_url:
+            self.logger.warning("Cell broadcast gateway URL not configured. Cannot send alert.")
+            return
+
+        self.logger.debug(f"Generated CAP XML:\n{cap_xml}")
+        try:
+            headers = {'Content-Type': 'application/cap+xml'}
+            response = requests.post(gateway_url, data=cap_xml.encode('utf-8'), headers=headers)
+            self.logger.info(f"Successfully submitted CAP alert to gateway: {gateway_url} (Status: Mocked)")
+        except requests.exceptions.RequestException as e:
+            self.logger.error(f"Failed to submit CAP alert to gateway: {e}")
+
+    async def _send_telegram_alert_async(self, message, detection_data):
+        """Coroutine to send alert via Telegram."""
+        if not self.telegram_bot: return
+        try:
+            await self.telegram_bot.send_message(chat_id=self.telegram_chat_id, text=message)
+            image_path = f"static/{detection_data.get('image_path')}"
+            if image_path and Path(image_path).exists():
+                with open(image_path, 'rb') as photo:
+                    await self.telegram_bot.send_photo(chat_id=self.telegram_chat_id, photo=photo)
+            self.logger.info("Telegram alert sent successfully")
+        except Exception as e:
+            self.logger.error(f"Failed to send Telegram alert: {e}")
+
+    def _send_telegram_alert_sync(self, message, detection_data):
+        """Wrapper to run the async telegram function in a sync context."""
+        try:
+            asyncio.run(self._send_telegram_alert_async(message, detection_data))
+        except RuntimeError: # Handles case where an event loop is already running
+            loop = asyncio.get_event_loop()
+            loop.create_task(self._send_telegram_alert_async(message, detection_data))
+
+    def _send_sms_alert(self, detection_data):
+        """Send alert via SMS using Twilio."""
+        if not self.twilio_client: return
+        try:
+            short_message = f"WILDLIFE ALERT: {detection_data.get('species', 'Unknown')} detected at {detection_data.get('created_at').strftime('%H:%M:%S')}. Risk: {detection_data.get('risk_level')}."
+            for number in self.twilio_to_numbers:
+                self.twilio_client.messages.create(body=short_message, from_=self.twilio_from, to=number)
+            self.logger.info("SMS alerts sent successfully")
+        except Exception as e:
+            self.logger.error(f"Failed to send SMS alert: {e}")
+    def _send_mobile_app_alert(self, detection_data):
+        """Send alert to the mobile app via Socket.IO."""
+        if self.socketio:
+            try:
+                # Ensure datetime is JSON serializable
+                if 'created_at' in detection_data and isinstance(detection_data['created_at'], datetime):
+                    detection_data['created_at'] = detection_data['created_at'].isoformat()
+                
+                self.socketio.emit('new_alert', detection_data)
+                self.logger.info("Mobile app alert sent successfully via Socket.IO")
+            except Exception as e:
+                self.logger.error(f"Failed to send mobile app alert via Socket.IO: {e}")
+        else:
+            self.logger.warning("Socket.IO not configured, cannot send mobile app alert.")
+
+
+    def _send_desktop_alert(self, detection_data):
+        """Send desktop notification."""
+        try:
+            notification.notify(
+                title=f"Wildlife Alert: {detection_data.get('species', 'Unknown')}",
+                message=f"Risk Level: {detection_data.get('risk_level')}\nConfidence: {detection_data.get('confidence', 0)*100:.1f}%",
+                timeout=10
+            )
+            self.logger.info("Desktop notification sent")
+        except Exception as e:
+            self.logger.error(f"Failed to send desktop notification: {e}")
+
+src/dashboard/templates/base.html
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>{% block title %}Wildlife Detection System{% endblock %}</title>
+    <style>
+        body { font-family: Arial, sans-serif; margin: 0; background: #f0f2f5; color: #333; }
+        .navbar { background-color: #333; overflow: hidden; box-shadow: 0 2px 4px rgba(0,0,0,0.1); }
+        .navbar a { float: left; display: block; color: white; text-align: center; padding: 14px 20px; text-decoration: none; }
+        .navbar a:hover { background-color: #575757; }
+        .content { padding: 20px; }
+    </style>
+</head>
+<body>
+<div class="navbar">
+  <a href="{{ url_for('monitoring') }}">👁️ Monitoring</a>
+  <a href="{{ url_for('data') }}">📊 Data</a>
+  <a href="{{ url_for('chatbot_page') }}">🤖 Chatbot</a>
+</div>
+<div class="content">
+  {% block content %}{% endblock %}
+</div>
+</body>
+</html>
+
+src/dashboard/templates/chatbot.html
+{% extends "base.html" %}
+{% block title %}Guide Chatbot{% endblock %}
+{% block content %}
+    <style>
+        h1 { text-align: center; }
+        #chat-container { max-width: 700px; margin: auto; border: 1px solid #ccc; border-radius: 10px; padding: 20px; background: white; box-shadow: 0 0 10px rgba(0,0,0,0.1); }
+        #chat-box { height: 400px; overflow-y: auto; border-bottom: 1px solid #ccc; padding: 10px; margin-bottom: 10px; display: flex; flex-direction: column; }
+        .message { max-width: 80%; padding: 10px 15px; border-radius: 15px; margin-bottom: 10px; line-height: 1.4; white-space: pre-wrap; }
+        .user-msg { background-color: #007bff; color: white; align-self: flex-end; }
+        .bot-msg { background-color: #f1f1f1; color: black; align-self: flex-start; }
+        #chat-input { display: flex; }
+        #user-input { flex-grow: 1; padding: 10px; border: 1px solid #ccc; border-radius: 5px; }
+        #send-btn { padding: 10px 20px; margin-left: 10px; background-color: #007bff; color: white; border: none; cursor: pointer; border-radius: 5px; }
+    </style>
+    <div id="chat-container">
+        <h1>Guide Chatbot 🤖</h1>
+        <div id="chat-box">
+            <div class="message bot-msg">Hello! Ask me about the detection history. Try 'help' to see what I can do.</div>
+        </div>
+        <div id="chat-input">
+            <input type="text" id="user-input" placeholder="Type your message..." autocomplete="off">
+            <button id="send-btn">Send</button>
+        </div>
+    </div>
+    <script>
+        const chatBox = document.getElementById('chat-box');
+        const userInput = document.getElementById('user-input');
+        const sendBtn = document.getElementById('send-btn');
+        async function sendMessage() {
+            const messageText = userInput.value.trim();
+            if (messageText === '') return;
+            appendMessage(messageText, 'user-msg');
+            userInput.value = '';
+            try {
+                const response = await fetch('/ask_chatbot', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ message: messageText })
+                });
+                const data = await response.json();
+                appendMessage(data.response, 'bot-msg');
+            } catch (error) {
+                appendMessage('Sorry, something went wrong.', 'bot-msg');
+            }
+        }
+        function appendMessage(text, className) {
+            const msgDiv = document.createElement('div');
+            msgDiv.classList.add('message', className);
+            msgDiv.textContent = text;
+            chatBox.appendChild(msgDiv);
+            chatBox.scrollTop = chatBox.scrollHeight;
+        }
+        sendBtn.addEventListener('click', sendMessage);
+        userInput.addEventListener('keypress', (e) => { if (e.key === 'Enter') sendMessage(); });
+    </script>
+{% endblock %}
+
+src/dashboard/templates/data.html
+{% extends "base.html" %}
+
+{% block title %}Data Dashboard{% endblock %}
+
+{% block content %}
+<head>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <style>
+        h1, h2 { text-align: center; color: #1a253c; }
+        .container { max-width: 1200px; margin: auto; display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 20px; }
+        .card { background-color: #ffffff; border-radius: 8px; padding: 20px; box-shadow: 0 4px 6px rgba(0,0,0,0.1); }
+        .card h2 { margin-top: 0; border-bottom: 2px solid #eef; padding-bottom: 10px; }
+        .full-width { grid-column: 1 / -1; }
+        .stat-card { text-align: center; }
+        .stat-value { font-size: 2.5em; font-weight: 700; color: #007bff; }
+        .stat-label { font-size: 1.1em; color: #6c757d; }
+        table { width: 100%; border-collapse: collapse; margin-top: 15px; }
+        th, td { text-align: left; padding: 12px; border-bottom: 1px solid #ddd; }
+        .thumbnail { width: 100px; height: auto; border-radius: 5px; background-color: #f0f0f0; }
+        .chart-container { position: relative; height: 350px; width: 100%; }
+    </style>
+</head>
+
+<h1>Detection Analytics</h1>
+
+<div class="container">
+    <div class="card">
+        <h2>Species Distribution</h2>
+        <div class="chart-container">
+            <canvas id="speciesPieChart"></canvas>
+        </div>
+    </div>
+    <div class="card">
+        <h2>Hourly Activity</h2>
+        <div class="chart-container">
+            <canvas id="hourlyBarChart"></canvas>
+        </div>
+    </div>
+</div>
+
+<div class="container" style="margin-top: 20px;">
+    <div class="card stat-card">
+        <div id="total-detections" class="stat-value">...</div>
+        <div class="stat-label">Total Detections</div>
+    </div>
+    <div class="card stat-card">
+        <div id="today-detections" class="stat-value">...</div>
+        <div class="stat-label">Detections Today</div>
+    </div>
+    <div class="card full-width">
+        <h2>Species Breakdown</h2>
+        <table id="species-table">
+            <thead><tr><th>Species</th><th>Count</th><th>Avg. Confidence</th></tr></thead>
+            <tbody></tbody>
+        </table>
+    </div>
+    <div class="card full-width">
+        <h2>Recent Alerts</h2>
+        <table id="alerts-table">
+            <thead><tr><th>Image</th><th>Timestamp</th><th>Species</th><th>Confidence</th><th>Risk Level</th></tr></thead>
+            <tbody></tbody>
+        </table>
+    </div>
+</div>
+
+<script>
+    document.addEventListener('DOMContentLoaded', function() {
+        let speciesPieChart = null;
+        let hourlyBarChart = null;
+
+        async function fetchAndUpdateData() {
+            try {
+                // --- Part 1: Fetch data for stats and tables ---
+                const statsResponse = await fetch('/api/stats');
+                const statsData = await statsResponse.json();
+                
+                document.getElementById('total-detections').textContent = statsData.total_detections || 0;
+                document.getElementById('today-detections').textContent = statsData.today_detections || 0;
+                
+                // --- THIS IS THE RESTORED LOGIC FOR THE TABLES ---
+                const speciesTable = document.querySelector('#species-table tbody');
+                speciesTable.innerHTML = '';
+                if (statsData.species_stats && statsData.species_stats.length > 0) {
+                    statsData.species_stats.forEach(item => {
+                        speciesTable.innerHTML += `<tr><td>${item.species}</td><td>${item.count}</td><td>${(item.avg_confidence * 100).toFixed(1)}%</td></tr>`;
+                    });
+                } else {
+                    speciesTable.innerHTML = `<tr><td colspan="3" style="text-align:center;">No data available.</td></tr>`;
+                }
+
+                const alertsTable = document.querySelector('#alerts-table tbody');
+                alertsTable.innerHTML = '';
+                if (statsData.recent_alerts && statsData.recent_alerts.length > 0) {
+                    statsData.recent_alerts.forEach(alert => {
+                        const timestamp = new Date(alert.created_at).toLocaleString();
+                        const imageUrl = `{{ url_for('static', filename='') }}${alert.image_path}`;
+                        alertsTable.innerHTML += `
+                            <tr>
+                                <td><img src="${imageUrl}" alt="Detection" class="thumbnail" onerror="this.style.display='none'"></td>
+                                <td>${timestamp}</td>
+                                <td>${alert.species}</td>
+                                <td>${(alert.confidence * 100).toFixed(1)}%</td>
+                                <td>${alert.risk_level || 'N/A'}</td>
+                            </tr>`;
+                    });
+                } else {
+                    alertsTable.innerHTML = `<tr><td colspan="5" style="text-align:center;">No recent alerts.</td></tr>`;
+                }
+                // --- END OF RESTORED LOGIC ---
+
+                // --- Part 2: Fetch data for charts ---
+                const chartResponse = await fetch('/api/chart-data');
+                const chartData = await chartResponse.json();
+
+                // Update Pie Chart
+                const pieLabels = chartData.species_pie_chart.map(item => item.species);
+                const pieCounts = chartData.species_pie_chart.map(item => item.count);
+
+                if (!speciesPieChart) {
+                    const pieCtx = document.getElementById('speciesPieChart').getContext('2d');
+                    speciesPieChart = new Chart(pieCtx, {
+                        type: 'pie',
+                        data: { labels: pieLabels, datasets: [{ data: pieCounts, backgroundColor: ['#FF6384', '#36A2EB', '#FFCE56', '#4BC0C0', '#9966FF', '#FF9F40'] }] },
+                        options: { responsive: true, maintainAspectRatio: false }
+                    });
+                } else {
+                    speciesPieChart.data.labels = pieLabels;
+                    speciesPieChart.data.datasets[0].data = pieCounts;
+                    speciesPieChart.update();
+                }
+
+                // Update Bar Chart
+                const barLabels = Array.from({ length: 24 }, (_, i) => i.toString().padStart(2, '0'));
+                const barCounts = Array(24).fill(0);
+                chartData.hourly_bar_chart.forEach(item => { barCounts[parseInt(item.hour)] = item.count; });
+                
+                if (!hourlyBarChart) {
+                    const barCtx = document.getElementById('hourlyBarChart').getContext('2d');
+                    hourlyBarChart = new Chart(barCtx, {
+                        type: 'bar',
+                        data: { labels: barLabels, datasets: [{ label: 'Detections per Hour', data: barCounts, backgroundColor: 'rgba(54, 162, 235, 0.6)' }] },
+                        options: { responsive: true, maintainAspectRatio: false, scales: { y: { beginAtZero: true } } }
+                    });
+                } else {
+                    hourlyBarChart.data.datasets[0].data = barCounts;
+                    hourlyBarChart.update();
+                }
+
+            } catch (error) { console.error("Failed to fetch and update data:", error); }
+        }
+
+        fetchAndUpdateData();
+        setInterval(fetchAndUpdateData, 15000);
+    });
+</script>
+{% endblock %}
+
+src/dashboard/templates/monitoring.html
+{% extends "base.html" %}
+{% block title %}Live Monitoring{% endblock %}
+{% block content %}
+  <h1 style="text-align: center;">Live Intrusion Detection Feed</h1>
+  <div style="text-align: center; margin-top: 20px;">
+    <img src="{{ url_for('video') }}" alt="Live detection stream" style="border: 3px solid #333; border-radius: 10px; max-width: 90%;">
+  </div>
+{% endblock %}
+
+src/dashboard/app.py
+from flask import Flask, render_template, jsonify, Response, request
+from flask_socketio import SocketIO
+import sqlite3
+from datetime import datetime, timedelta
+import logging
+import time
+
+def create_dashboard_app(config, system):
+    """Create and configure Flask application."""
+    app = Flask(__name__)
+    socketio = SocketIO(app)
+    
+    logger = logging.getLogger(__name__)
+    db_path = config['database']['path']
+
+    def get_db_connection():
+        conn = sqlite3.connect(db_path, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    # --- Page Routes ---
+    @app.route('/')
+    def monitoring():
+        return render_template('monitoring.html')
+
+    @app.route('/data')
+    def data():
+        return render_template('data.html')
+
+    @app.route('/chatbot')
+    def chatbot_page():
+        return render_template('chatbot.html')
+
+    # --- Video Stream Endpoint ---
+    def generate_frames():
+        """Streams the processed frames from the main detection loop in main.py."""
+        while True:
+            time.sleep(0.05) # Yield frames at ~20fps to prevent high CPU usage
+            with system.frame_lock:
+                if system.latest_processed_frame is None:
+                    continue
+                frame_bytes = system.latest_processed_frame
+            yield (b'--frame\r\n'
+                   b'Content-Type: image/jpeg\r\n\r\n' + frame_bytes + b'\r\n')
+
+    @app.route('/video')
+    def video():
+        return Response(generate_frames(), mimetype='multipart/x-mixed-replace; boundary=frame')
+    
+    # --- API Endpoint ---
+    @app.route('/api/stats')
+    def get_stats():
+        try:
+            conn = get_db_connection()
+            total_detections = conn.execute('SELECT COUNT(*) as count FROM detections').fetchone()['count']
+            today = datetime.now().strftime('%Y-%m-%d')
+            today_detections = conn.execute('SELECT COUNT(*) as count FROM detections WHERE DATE(created_at) = ?', (today,)).fetchone()['count']
+            species_stats = conn.execute('SELECT species, COUNT(*) as count, AVG(confidence) as avg_confidence FROM detections GROUP BY species ORDER BY count DESC').fetchall()
+            recent_alerts = conn.execute('SELECT species, confidence, created_at, risk_level, image_path FROM detections WHERE alert_sent = 1 ORDER BY created_at DESC LIMIT 10').fetchall()
+            conn.close()
+            return jsonify({
+                'total_detections': total_detections,
+                'today_detections': today_detections,
+                'species_stats': [dict(row) for row in species_stats],
+                'recent_alerts': [dict(row) for row in recent_alerts]
+            })
+        except Exception as e:
+            logger.error(f"Error getting stats: {e}")
+            return jsonify({'error': str(e)}), 500
+
+    # --- Chatbot Logic ---
+    def parse_message(message, cursor):
+        intent, entities = None, {}
+        if any(keyword in message for keyword in ['how many', 'count', 'total']): intent = 'get_count'
+        elif any(keyword in message for keyword in ['last', 'latest', 'most recent']): intent = 'get_last_detection'
+        elif any(keyword in message for keyword in ['summary', 'show me', 'list all']): intent = 'get_summary'
+        elif any(keyword in message for keyword in ['most common', 'peak activity']): intent = 'get_trend'
+        elif any(keyword in message for keyword in ['help', 'what do you do']): intent = 'get_info'
+        if 'today' in message: entities['timeframe'] = 'today'
+        elif 'yesterday' in message: entities['timeframe'] = 'yesterday'
+        known_species = [row['species'] for row in cursor.execute("SELECT DISTINCT species FROM detections").fetchall()]
+        for s in known_species:
+            if s in message: entities['species'] = s; break
+        return intent, entities
+
+    def handle_get_count(entities, cursor):
+        sql, params, where_clauses = "SELECT COUNT(*) as count FROM detections", [], []
+        if 'species' in entities: where_clauses.append("species = ?"); params.append(entities['species'])
+        if entities.get('timeframe') == 'today': where_clauses.append("DATE(created_at) = ?"); params.append(datetime.now().strftime('%Y-%m-%d'))
+        elif entities.get('timeframe') == 'yesterday': where_clauses.append("DATE(created_at) = ?"); params.append((datetime.now() - timedelta(days=1)).strftime('%Y-%m-%d'))
+        if where_clauses: sql += " WHERE " + " AND ".join(where_clauses)
+        count = cursor.execute(sql, params).fetchone()['count']
+        species_part = f" for '{entities.get('species')}'" if 'species' in entities else ""
+        time_part = f" for {entities.get('timeframe')}" if 'timeframe' in entities else ""
+        return f"I found {count} detections{species_part}{time_part}."
+
+    def handle_get_last_detection(entities, cursor):
+        record = cursor.execute("SELECT species, created_at FROM detections ORDER BY created_at DESC LIMIT 1").fetchone()
+        if record: return f"The last detection was a {record['species']} at {datetime.fromisoformat(record['created_at']).strftime('%I:%M %p, %b %d')}."
+        return "No detections recorded yet."
+
+    def handle_get_summary(entities, cursor):
+        timeframe = entities.get('timeframe', 'today')
+        date_to_check = datetime.now().strftime('%Y-%m-%d') if timeframe == 'today' else (datetime.now() - timedelta(days=1)).strftime('%Y-%m-%d')
+        records = cursor.execute("SELECT species, created_at FROM detections WHERE DATE(created_at) = ? ORDER BY created_at DESC", (date_to_check,)).fetchall()
+        if not records: return f"There were no detections recorded for {timeframe}."
+        summary_list = [f"- A {row['species']} was seen at {datetime.fromisoformat(row['created_at']).strftime('%I:%M %p')}." for row in records]
+        return f"Here is a summary of detections from {timeframe}:\n" + "\n".join(summary_list)
+
+    def handle_get_trend(entities, cursor, user_message):
+        if "most common" in user_message:
+            record = cursor.execute("SELECT species, COUNT(*) as count FROM detections GROUP BY species ORDER BY count DESC LIMIT 1").fetchone()
+            if record: return f"The most frequently detected animal is the '{record['species']}', with {record['count']} sightings."
+            return "Not enough data to determine the most common animal."
+        if "peak activity" in user_message:
+            record = cursor.execute("SELECT strftime('%H', created_at) as hour, COUNT(*) as count FROM detections GROUP BY hour ORDER BY count DESC LIMIT 1").fetchone()
+            if record:
+                hour = int(record['hour']); period, display_hour = ("AM", hour) if hour < 12 else ("PM", hour - 12); display_hour = 12 if display_hour == 0 else display_hour
+                return f"Peak activity is around {display_hour}:00 {period}."
+            return "Not enough data to determine a peak activity time."
+        return "I can find the 'most common' animal or 'peak activity' time."
+
+    @app.route('/ask_chatbot', methods=['POST'])
+    def ask_chatbot():
+        user_message = request.json.get('message', '').lower()
+        bot_response = "Sorry, I don't understand. Try asking 'help' to see what I can do."
+        conn = get_db_connection(); cursor = conn.cursor()
+        try:
+            intent, entities = parse_message(user_message, cursor)
+            intent_handlers = {
+                'get_count': handle_get_count, 'get_last_detection': handle_get_last_detection,
+                'get_summary': handle_get_summary, 'get_trend': lambda e, c: handle_get_trend(e, c, user_message)
+            }
+            if intent in intent_handlers: bot_response = intent_handlers[intent](entities, cursor)
+            elif intent == 'get_info': bot_response = "I am a data assistant for the Wildlife Detection System."
+        except Exception as e:
+            logger.error(f"Chatbot logic failed: {e}"); bot_response = "Sorry, I had trouble processing that request."
+        finally: conn.close()
+        return jsonify({'response': bot_response})
+# In src/dashboard/app.py
+
+    stored_alerts = []
+
+    @app.route('/api/alerts', methods=['POST'])
+    def receive_alert():
+        """Receives an alert and stores it."""
+        alert_data = request.json
+        stored_alerts.append(alert_data)
+        logger.info(f"Received alert: {alert_data}")
+        socketio.emit('new_alert', alert_data)
+        return jsonify({"status": "success"}), 201
+
+    @app.route('/api/alerts', methods=['GET'])
+    def get_alerts():
+        """Returns all stored alerts."""
+        return jsonify(stored_alerts)
+
+    @app.route('/api/chart-data')
+    def chart_data():
+        """Provides data specifically formatted for the charts."""
+        conn = get_db_connection()
+        
+        # Data for the pie chart (species breakdown)
+        species_data = conn.execute(
+            "SELECT species, COUNT(*) as count FROM detections GROUP BY species"
+        ).fetchall()
+        
+        # Data for the bar chart (detections per hour)
+        hourly_data = conn.execute(
+            "SELECT strftime('%H', created_at) as hour, COUNT(*) as count FROM detections GROUP BY hour ORDER BY hour"
+        ).fetchall()
+
+        conn.close()
+
+        return jsonify({
+            'species_pie_chart': [dict(row) for row in species_data],
+            'hourly_bar_chart': [dict(row) for row in hourly_data]
+        })
+    return app, socketio
+
+src/detection/wild_detector.py
+
+import cv2
+import numpy as np
+from ultralytics import YOLO
+import logging
+import time
+from pathlib import Path
+
+class WildlifeDetector:
+    """YOLOv8-based wildlife detection system."""
+    
+    def __init__(self, config):
+        self.config = config
+        self.logger = logging.getLogger(__name__)
+        
+        # Load YOLO model
+        model_path = config['model'].get('custom_model_path')
+        if model_path and Path(model_path).exists():
+            self.model = YOLO(model_path)
+            self.logger.info(f"Loaded custom model: {model_path}")
+        else:
+            self.model = YOLO(config['model']['name'])
+            self.logger.info(f"Loaded pretrained model: {config['model']['name']}")
+        
+        # Detection parameters
+        self.confidence_threshold = config['model']['confidence_threshold']
+        self.iou_threshold = config['model']['iou_threshold']
+        self.classes_of_interest = config['model']['classes_of_interest']
+        
+        # Wildlife classification
+        self.wildlife_classes = config['wildlife_classes']
+        self.last_alert_time = {}
+        
+        # COCO class names (for reference)
+        self.coco_classes = {
+            0: 'person', 15: 'cat', 16: 'dog', 17: 'horse', 18: 'sheep',
+            19: 'cow', 20: 'elephant', 21: 'bear', 22: 'zebra', 23: 'giraffe'
+        }
+    
+    def detect(self, frame, roi_coords=None):
+        """
+        Detect wildlife in frame.
+        
+        Args:
+            frame: Input image frame
+            roi_coords: Region of Interest coordinates [(x1,y1), (x2,y2), ...]
+            
+        Returns:
+            List of detection dictionaries
+        """
+        detections = []
+        
+        # Run YOLO detection
+        results = self.model(
+            frame,
+            conf=self.confidence_threshold,
+            iou=self.iou_threshold,
+            classes=self.classes_of_interest,
+            verbose=False
+        )
+        
+        for result in results:
+            boxes = result.boxes
+            if boxes is not None:
+                for box in boxes:
+                    # Extract detection data
+                    x1, y1, x2, y2 = box.xyxy[0].cpu().numpy()
+                    confidence = box.conf[0].cpu().numpy()
+                    class_id = int(box.cls[0].cpu().numpy())
+                    
+                    # Get center point for ROI checking
+                    center_x = int((x1 + x2) / 2)
+                    center_y = int((y1 + y2) / 2)
+                    
+                    # Check if detection is within ROI
+                    if roi_coords and not self._point_in_roi(center_x, center_y, roi_coords):
+                        continue
+                    
+                    # Get class name
+                    class_name = self.coco_classes.get(class_id, f"class_{class_id}")
+                    
+                    detection = {
+                        'bbox': [int(x1), int(y1), int(x2), int(y2)],
+                        'confidence': float(confidence),
+                        'class_id': class_id,
+                        'class_name': class_name,
+                        'center': [center_x, center_y],
+                        'timestamp': time.time()
+                    }
+                    
+                    detections.append(detection)
+        
+        return detections
+    
+    def _point_in_roi(self, x, y, roi_coords):
+        """Check if point is within Region of Interest polygon."""
+        if not roi_coords or len(roi_coords) < 3:
+            return True
+        
+        roi_array = np.array(roi_coords, np.int32)
+        return cv2.pointPolygonTest(roi_array, (x, y), False) >= 0
+    
+    def should_alert(self, detection):
+        """
+        Determine if detection should trigger an alert.
+        
+        Args:
+            detection: Detection dictionary
+            
+        Returns:
+            bool: Whether to send alert
+        """
+        class_name = detection['class_name']
+        current_time = time.time()
+        
+        # Check cooldown period
+        if class_name in self.last_alert_time:
+            time_diff = current_time - self.last_alert_time[class_name]
+            if time_diff < self.config['alerts']['cooldown_seconds']:
+                return False
+        
+        # Check if species requires alerting
+        all_species = []
+        all_species.extend(self.wildlife_classes['high_risk'])
+        all_species.extend(self.wildlife_classes['medium_risk'])
+        all_species.extend(self.wildlife_classes['low_risk'])
+        
+        if class_name.lower() in [species.lower() for species in all_species]:
+            self.last_alert_time[class_name] = current_time
+            return True
+        
+        return False
+    
+    def get_risk_level(self, class_name):
+        """Get risk level for detected species."""
+        class_name_lower = class_name.lower()
+        
+        if class_name_lower in [s.lower() for s in self.wildlife_classes['high_risk']]:
+            return 'HIGH'
+        elif class_name_lower in [s.lower() for s in self.wildlife_classes['medium_risk']]:
+            return 'MEDIUM'
+        elif class_name_lower in [s.lower() for s in self.wildlife_classes['low_risk']]:
+            return 'LOW'
+        
+        return 'UNKNOWN'
+    
+    def draw_detections(self, frame, detections, roi_coords=None):
+        """
+        Draw detection boxes and ROI on frame.
+        
+        Args:
+            frame: Input image
+            detections: List of detections
+            roi_coords: ROI coordinates
+            
+        Returns:
+            Annotated frame
+        """
+        annotated_frame = frame.copy()
+        
+        # Draw ROI if specified
+        if roi_coords and len(roi_coords) >= 3:
+            roi_array = np.array(roi_coords, np.int32)
+            cv2.polylines(
+                annotated_frame, 
+                [roi_array], 
+                True, 
+                self.config['roi']['roi_color'], 
+                2
+            )
+            
+            # Add ROI label
+            cv2.putText(
+                annotated_frame,
+                "MONITORING ZONE",
+                (roi_coords[0][0], roi_coords[0][1] - 10),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.7,
+                self.config['roi']['roi_color'],
+                2
+            )
+        
+        # Draw detections
+        for detection in detections:
+            x1, y1, x2, y2 = detection['bbox']
+            class_name = detection['class_name']
+            confidence = detection['confidence']
+            risk_level = self.get_risk_level(class_name)
+            
+            # Color coding based on risk level
+            colors = {
+                'HIGH': (0, 0, 255),     # Red
+                'MEDIUM': (0, 165, 255), # Orange
+                'LOW': (0, 255, 0),      # Green
+                'UNKNOWN': (128, 128, 128) # Gray
+            }
+            
+            color = colors.get(risk_level, colors['UNKNOWN'])
+            
+            # Draw bounding box
+            cv2.rectangle(annotated_frame, (x1, y1), (x2, y2), color, 2)
+            
+            # Draw label
+            label = f"{class_name} {confidence:.2f} ({risk_level})"
+            label_size = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)[0]
+            
+            # Background for text
+            cv2.rectangle(
+                annotated_frame,
+                (x1, y1 - label_size[1] - 10),
+                (x1 + label_size[0], y1),
+                color,
+                -1
+            )
+            
+            # Text
+            cv2.putText(
+                annotated_frame,
+                label,
+                (x1, y1 - 5),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.6,
+                (255, 255, 255),
+                2
+            )
+        
+        # Add system info
+        info_text = f"Detections: {len(detections)} | Status: MONITORING"
+        cv2.putText(
+            annotated_frame,
+            info_text,
+            (10, 30),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.7,
+            (0, 255, 0),
+            2
+        )
+        
+        return annotated_frame
+
+src/utils/database_manager.py
+
+
+
+
+
+"""
+Database Manager Module
+======================
+
+Handles SQLite database operations for wildlife detection system.
+"""
+
+import sqlite3
+import logging
+from pathlib import Path
+import time
+from datetime import datetime
+
+class DatabaseManager:
+    """Manages SQLite database for detection storage."""
+    
+    def __init__(self, config):
+        self.config = config
+        self.logger = logging.getLogger(__name__)
+        self.db_path = config['database']['path']
+        
+        # Ensure database directory exists
+        Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
+        
+        # Initialize database
+        self._init_database()
+    
+    def _init_database(self):
+        """Initialize database tables."""
+        try:
+            conn = sqlite3.connect(self.db_path)
+            cursor = conn.cursor()
+            
+            # Create detections table
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS detections (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp REAL NOT NULL,
+                    frame_number INTEGER,
+                    species TEXT NOT NULL,
+                    confidence REAL NOT NULL,
+                    bbox_x1 INTEGER,
+                    bbox_y1 INTEGER,
+                    bbox_x2 INTEGER,
+                    bbox_y2 INTEGER,
+                    center_x INTEGER,
+                    center_y INTEGER,
+                    risk_level TEXT,
+                    alert_sent INTEGER DEFAULT 0,
+                    image_path TEXT,
+                    video_path TEXT,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            ''')
+            
+            # Create alerts table
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS alerts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    detection_id INTEGER,
+                    alert_type TEXT NOT NULL,
+                    status TEXT DEFAULT 'sent',
+                    message TEXT,
+                    timestamp REAL NOT NULL,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    FOREIGN KEY (detection_id) REFERENCES detections (id)
+                )
+            ''')
+            
+            # Create system_logs table
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS system_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    log_level TEXT NOT NULL,
+                    message TEXT NOT NULL,
+                    module TEXT,
+                    timestamp REAL NOT NULL,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            ''')
+            
+            conn.commit()
+            conn.close()
+            
+            self.logger.info("Database initialized successfully")
+            
+        except Exception as e:
+            self.logger.error(f"Failed to initialize database: {e}")
+            raise
+    
+    def save_detection(self, detection_data):
+        """
+        Save detection to database.
+        
+        Args:
+            detection_data: Dictionary containing detection information
+            
+        Returns:
+            int: Detection ID
+        """
+        try:
+            conn = sqlite3.connect(self.db_path)
+            cursor = conn.cursor()
+            
+            # Determine risk level
+            risk_level = self._get_risk_level(detection_data.get('species', ''))
+            
+            cursor.execute('''
+                INSERT INTO detections (
+                    timestamp, frame_number, species, confidence,
+                    bbox_x1, bbox_y1, bbox_x2, bbox_y2,
+                    center_x, center_y, risk_level, alert_sent, image_path
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ''', (
+                detection_data.get('timestamp', time.time()),
+                detection_data.get('frame_number'),
+                detection_data.get('species', 'Unknown'),
+                detection_data.get('confidence', 0.0),
+                detection_data.get('bbox', [None, None, None, None])[0],
+                detection_data.get('bbox', [None, None, None, None])[1],
+                detection_data.get('bbox', [None, None, None, None])[2],
+                detection_data.get('bbox', [None, None, None, None])[3],
+                detection_data.get('center', [None, None])[0] if detection_data.get('center') else None,
+                detection_data.get('center', [None, None])[1] if detection_data.get('center') else None,
+                risk_level,
+                1 if detection_data.get('alert_required', False) else 0,
+                detection_data.get('image_path')
+            ))
+            
+            detection_id = cursor.lastrowid
+            conn.commit()
+            conn.close()
+            
+            self.logger.debug(f"Saved detection {detection_id} for species: {detection_data.get('species')}")
+            return detection_id
+            
+        except Exception as e:
+            self.logger.error(f"Failed to save detection: {e}")
+            raise
+    
+    def save_alert(self, detection_id, alert_type, message, status='sent'):
+        """Save alert information to database."""
+        try:
+            conn = sqlite3.connect(self.db_path)
+            cursor = conn.cursor()
+            
+            cursor.execute('''
+                INSERT INTO alerts (detection_id, alert_type, status, message, timestamp)
+                VALUES (?, ?, ?, ?, ?)
+            ''', (detection_id, alert_type, status, message, time.time()))
+            
+            alert_id = cursor.lastrowid
+            conn.commit()
+            conn.close()
+            
+            self.logger.debug(f"Saved alert {alert_id} for detection {detection_id}")
+            return alert_id
+            
+        except Exception as e:
+            self.logger.error(f"Failed to save alert: {e}")
+            raise
+    
+    def get_detections(self, limit=None, species=None, start_time=None, end_time=None):
+        """Get detections with optional filtering."""
+        try:
+            conn = sqlite3.connect(self.db_path)
+            conn.row_factory = sqlite3.Row
+            
+            query = "SELECT * FROM detections WHERE 1=1"
+            params = []
+            
+            if species:
+                query += " AND species = ?"
+                params.append(species)
+            
+            if start_time:
+                query += " AND timestamp >= ?"
+                params.append(start_time)
+            
+            if end_time:
+                query += " AND timestamp <= ?"
+                params.append(end_time)
+            
+            query += " ORDER BY timestamp DESC"
+            
+            if limit:
+                query += " LIMIT ?"
+                params.append(limit)
+            
+            cursor = conn.cursor()
+            cursor.execute(query, params)
+            detections = cursor.fetchall()
+            
+            conn.close()
+            return [dict(row) for row in detections]
+            
+        except Exception as e:
+            self.logger.error(f"Failed to get detections: {e}")
+            return []
+    
+    def get_statistics(self):
+        """Get detection statistics."""
+        try:
+            conn = sqlite3.connect(self.db_path)
+            cursor = conn.cursor()
+            
+            stats = {}
+            
+            # Total detections
+            cursor.execute("SELECT COUNT(*) FROM detections")
+            stats['total_detections'] = cursor.fetchone()[0]
+            
+            # Today's detections
+            today = datetime.now().strftime('%Y-%m-%d')
+            cursor.execute("SELECT COUNT(*) FROM detections WHERE DATE(datetime(timestamp, 'unixepoch')) = ?", (today,))
+            stats['today_detections'] = cursor.fetchone()[0]
+            
+            # Species breakdown
+            cursor.execute("""
+                SELECT species, COUNT(*) as count, AVG(confidence) as avg_confidence
+                FROM detections 
+                GROUP BY species 
+                ORDER BY count DESC
+            """)
+            stats['species_breakdown'] = [
+                {'species': row[0], 'count': row[1], 'avg_confidence': row[2]}
+                for row in cursor.fetchall()
+            ]
+            
+            # Risk level breakdown
+            cursor.execute("""
+                SELECT risk_level, COUNT(*) as count
+                FROM detections 
+                GROUP BY risk_level
+            """)
+            stats['risk_breakdown'] = {row[0]: row[1] for row in cursor.fetchall()}
+            
+            conn.close()
+            return stats
+            
+        except Exception as e:
+            self.logger.error(f"Failed to get statistics: {e}")
+            return {}
+    
+    def cleanup_old_data(self, retention_days=30):
+        """Clean up old detection data."""
+        try:
+            cutoff_time = time.time() - (retention_days * 24 * 60 * 60)
+            
+            conn = sqlite3.connect(self.db_path)
+            cursor = conn.cursor()
+            
+            # Delete old detections
+            cursor.execute("DELETE FROM detections WHERE timestamp < ?", (cutoff_time,))
+            deleted_detections = cursor.rowcount
+            
+            # Delete orphaned alerts
+            cursor.execute("""
+                DELETE FROM alerts 
+                WHERE detection_id NOT IN (SELECT id FROM detections)
+            """)
+            deleted_alerts = cursor.rowcount
+            
+            # Delete old logs
+            cursor.execute("DELETE FROM system_logs WHERE timestamp < ?", (cutoff_time,))
+            deleted_logs = cursor.rowcount
+            
+            conn.commit()
+            conn.close()
+            
+            self.logger.info(f"Cleanup complete: {deleted_detections} detections, {deleted_alerts} alerts, {deleted_logs} logs deleted")
+            
+        except Exception as e:
+            self.logger.error(f"Failed to cleanup old data: {e}")
+    
+    def _get_risk_level(self, species):
+        """Determine risk level for species."""
+        species_lower = species.lower()
+        
+        high_risk = [s.lower() for s in self.config['wildlife_classes']['high_risk']]
+        medium_risk = [s.lower() for s in self.config['wildlife_classes']['medium_risk']]
+        low_risk = [s.lower() for s in self.config['wildlife_classes']['low_risk']]
+        
+        if species_lower in high_risk:
+            return 'HIGH'
+        elif species_lower in medium_risk:
+            return 'MEDIUM'
+        elif species_lower in low_risk:
+            return 'LOW'
+        
+        return 'UNKNOWN'
+
+
+src/utils/roi_aelector.py
+# Create ROI selector utility and save all components to CSV files
+roi_selector_content = """
+ROI Selector Module
+==================
+
+Interactive Region of Interest selection for wildlife monitoring zones.
+"""
+
+import cv2
+import numpy as np
+import logging
+
+class ROISelector:
+    """Interactive ROI (Region of Interest) selector for defining monitoring zones."""
+    
+    def __init__(self):
+        self.logger = logging.getLogger(__name__)
+        self.drawing = False
+        self.roi_points = []
+        self.temp_point = None
+        
+    def select_roi(self, frame):
+        """
+        Interactive ROI selection on frame.
+        
+        Args:
+            frame: Input image frame
+            
+        Returns:
+            List of ROI coordinates [(x1,y1), (x2,y2), ...]
+        """
+        self.roi_points = []
+        self.drawing = False
+        
+        # Create window and set mouse callback
+        cv2.namedWindow('ROI Selection', cv2.WINDOW_NORMAL)
+
+        cv2.setMouseCallback('ROI Selection', self._mouse_callback)
+        
+        display_frame = frame.copy()
+        
+        print("ROI Selection Instructions:")
+        print("- Left click to add points")
+        print("- Right click to remove last point")
+        print("- Press SPACE to finish selection")
+        print("- Press ESC to cancel")
+        
+        while True:
+            # Draw current ROI
+            temp_frame = display_frame.copy()
+            
+            # Draw completed polygon
+            if len(self.roi_points) > 2:
+                pts = np.array(self.roi_points, np.int32)
+                cv2.fillPoly(temp_frame, [pts], (0, 255, 0, 50))
+                cv2.polylines(temp_frame, [pts], True, (0, 255, 0), 2)
+            
+            # Draw current points
+            for i, point in enumerate(self.roi_points):
+                cv2.circle(temp_frame, point, 5, (0, 255, 0), -1)
+                cv2.putText(temp_frame, str(i+1), 
+                           (point[0]+10, point[1]-10),
+                           cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1)
+            
+            # Draw lines between points
+            if len(self.roi_points) > 1:
+                for i in range(len(self.roi_points)-1):
+                    cv2.line(temp_frame, self.roi_points[i], self.roi_points[i+1], (0, 255, 0), 2)
+            
+            # Draw temporary line to mouse
+            if self.temp_point and len(self.roi_points) > 0:
+                cv2.line(temp_frame, self.roi_points[-1], self.temp_point, (0, 255, 255), 1)
+            
+            # Add instructions
+            cv2.putText(temp_frame, f"Points: {len(self.roi_points)}", 
+                       (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
+            cv2.putText(temp_frame, "SPACE: Finish | ESC: Cancel", 
+                       (10, 60), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+            
+            cv2.imshow('ROI Selection', temp_frame)
+            
+            key = cv2.waitKey(1) & 0xFF
+            if key == 32:  # Space key - finish selection
+                if len(self.roi_points) >= 3:
+                    break
+                else:
+                    print("Need at least 3 points to define ROI")
+            elif key == 27:  # Escape key - cancel
+                self.roi_points = []
+                break
+        
+        cv2.destroyWindow('ROI Selection')
+        
+        if self.roi_points:
+            self.logger.info(f"ROI selected with {len(self.roi_points)} points")
+        else:
+            self.logger.info("ROI selection cancelled")
+        
+        return self.roi_points
+    
+    def _mouse_callback(self, event, x, y, flags, param):
+        """Mouse callback for ROI selection."""
+        if event == cv2.EVENT_LBUTTONDOWN:
+            # Add point
+            self.roi_points.append((x, y))
+            print(f"Added point {len(self.roi_points)}: ({x}, {y})")
+            
+        elif event == cv2.EVENT_RBUTTONDOWN:
+            # Remove last point
+            if self.roi_points:
+                removed = self.roi_points.pop()
+                print(f"Removed point: {removed}")
+                
+        elif event == cv2.EVENT_MOUSEMOVE:
+            # Update temporary point for preview
+            self.temp_point = (x, y)
+    
+    def load_roi_from_config(self, roi_coordinates):
+        """Load ROI from configuration."""
+        if roi_coordinates and isinstance(roi_coordinates, list):
+            return [(int(x), int(y)) for x, y in roi_coordinates]
+        return []
+    
+    def save_roi_to_config(self, roi_points, config_path="config.yaml"):
+        """Save ROI points to configuration file."""
+        try:
+            import yaml
+            
+            # Load existing config
+            with open(config_path, 'r') as file:
+                config = yaml.safe_load(file)
+            
+            # Update ROI coordinates
+            config['roi']['coordinates'] = roi_points
+            
+            # Save back to file
+            with open(config_path, 'w') as file:
+                yaml.dump(config, file, default_flow_style=False)
+            
+            self.logger.info(f"ROI saved to {config_path}")
+            
+        except Exception as e:
+            self.logger.error(f"Failed to save ROI to config: {e}")
+
+# Create CSV file with all the project components
+import pandas as pd
+
+project_components = {
+    'Component': [
+        'main.py',
+        'config.yaml', 
+        'requirements.txt',
+        'src/detection/wildlife_detector.py',
+        'src/alerts/alert_manager.py',
+        'src/dashboard/app.py',
+        'src/utils/database_manager.py',
+        'src/utils/roi_selector.py',
+        'src/preprocessing/data_loader.py',
+        'src/preprocessing/augmentation.py',
+        'notebooks/training_notebook.ipynb',
+        'tests/test_detection.py',
+        'docs/README.md',
+        'docs/SETUP.md',
+        'docs/API.md'
+    ],
+    'Description': [
+        'Main application entry point with system orchestration',
+        'YAML configuration file for all system settings',
+        'Python package dependencies for the project',
+        'YOLOv8-based wildlife detection with ROI support',
+        'Multi-channel alert system (Telegram, Email, SMS, Desktop)',
+        'Flask web dashboard for monitoring and visualization',
+        'SQLite database manager for detection storage',
+        'Interactive ROI selection utility',
+        'Data loading utilities for training datasets',
+        'Image augmentation pipeline for model training',
+        'Jupyter notebook for model training and evaluation',
+        'Unit tests for detection functionality',
+        'Project documentation and usage guide',
+        'Installation and setup instructions',
+        'API documentation for dashboard endpoints'
+    ],
+    'Priority': [
+        'Critical',
+        'Critical',
+        'Critical', 
+        'Critical',
+        'High',
+        'High',
+        'High',
+        'Medium',
+        'Medium',
+        'Medium',
+        'Low',
+        'Low',
+        'High',
+        'High',
+        'Medium'
+    ],
+    'Lines_of_Code': [
+        250,
+        80,
+        30,
+        200,
+        280,
+        180,
+        150,
+        120,
+        80,
+        60,
+        200,
+        100,
+        100,
+        80,
+        60
+    ]
+}
+
+components_df = pd.DataFrame(project_components)
+components_df.to_csv('wildlife_detection_components.csv', index=False)
+
+print("Wildlife Detection System - Project Components Summary:")
+print("=" * 60)
+print(components_df.to_string(index=False))
+
+print(f"\n✅ Project components saved to: wildlife_detection_components.csv")
+print(f"📊 Total components: {len(components_df)}")
+print(f"💻 Estimated total lines of code: {components_df['Lines_of_Code'].sum()}")
+
+

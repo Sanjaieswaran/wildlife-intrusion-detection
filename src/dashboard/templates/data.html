@@ -1,0 +1,156 @@
+{% extends "base.html" %}
+
+{% block title %}Data Dashboard{% endblock %}
+
+{% block content %}
+<head>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <style>
+        h1, h2 { text-align: center; color: #1a253c; }
+        .container { max-width: 1200px; margin: auto; display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 20px; }
+        .card { background-color: #ffffff; border-radius: 8px; padding: 20px; box-shadow: 0 4px 6px rgba(0,0,0,0.1); }
+        .card h2 { margin-top: 0; border-bottom: 2px solid #eef; padding-bottom: 10px; }
+        .full-width { grid-column: 1 / -1; }
+        .stat-card { text-align: center; }
+        .stat-value { font-size: 2.5em; font-weight: 700; color: #007bff; }
+        .stat-label { font-size: 1.1em; color: #6c757d; }
+        table { width: 100%; border-collapse: collapse; margin-top: 15px; }
+        th, td { text-align: left; padding: 12px; border-bottom: 1px solid #ddd; }
+        .thumbnail { width: 100px; height: auto; border-radius: 5px; background-color: #f0f0f0; }
+        .chart-container { position: relative; height: 350px; width: 100%; }
+    </style>
+</head>
+
+<h1>Detection Analytics</h1>
+
+<div class="container">
+    <div class="card">
+        <h2>Species Distribution</h2>
+        <div class="chart-container">
+            <canvas id="speciesPieChart"></canvas>
+        </div>
+    </div>
+    <div class="card">
+        <h2>Hourly Activity</h2>
+        <div class="chart-container">
+            <canvas id="hourlyBarChart"></canvas>
+        </div>
+    </div>
+</div>
+
+<div class="container" style="margin-top: 20px;">
+    <div class="card stat-card">
+        <div id="total-detections" class="stat-value">...</div>
+        <div class="stat-label">Total Detections</div>
+    </div>
+    <div class="card stat-card">
+        <div id="today-detections" class="stat-value">...</div>
+        <div class="stat-label">Detections Today</div>
+    </div>
+    <div class="card full-width">
+        <h2>Species Breakdown</h2>
+        <table id="species-table">
+            <thead><tr><th>Species</th><th>Count</th><th>Avg. Confidence</th></tr></thead>
+            <tbody></tbody>
+        </table>
+    </div>
+    <div class="card full-width">
+        <h2>Recent Alerts</h2>
+        <table id="alerts-table">
+            <thead><tr><th>Image</th><th>Timestamp</th><th>Species</th><th>Confidence</th><th>Risk Level</th></tr></thead>
+            <tbody></tbody>
+        </table>
+    </div>
+</div>
+
+<script>
+    document.addEventListener('DOMContentLoaded', function() {
+        let speciesPieChart = null;
+        let hourlyBarChart = null;
+
+        async function fetchAndUpdateData() {
+            try {
+                
+                const statsResponse = await fetch('/api/stats');
+                const statsData = await statsResponse.json();
+                
+                document.getElementById('total-detections').textContent = statsData.total_detections || 0;
+                document.getElementById('today-detections').textContent = statsData.today_detections || 0;
+                
+                
+                const speciesTable = document.querySelector('#species-table tbody');
+                speciesTable.innerHTML = '';
+                if (statsData.species_stats && statsData.species_stats.length > 0) {
+                    statsData.species_stats.forEach(item => {
+                        speciesTable.innerHTML += `<tr><td>${item.species}</td><td>${item.count}</td><td>${(item.avg_confidence * 100).toFixed(1)}%</td></tr>`;
+                    });
+                } else {
+                    speciesTable.innerHTML = `<tr><td colspan="3" style="text-align:center;">No data available.</td></tr>`;
+                }
+
+                const alertsTable = document.querySelector('#alerts-table tbody');
+                alertsTable.innerHTML = '';
+                if (statsData.recent_alerts && statsData.recent_alerts.length > 0) {
+                    statsData.recent_alerts.forEach(alert => {
+                        const timestamp = new Date(alert.created_at).toLocaleString();
+                        const imageUrl = `{{ url_for('static', filename='') }}${alert.image_path}`;
+                        alertsTable.innerHTML += `
+                            <tr>
+                                <td><img src="${imageUrl}" alt="Detection" class="thumbnail" onerror="this.style.display='none'"></td>
+                                <td>${timestamp}</td>
+                                <td>${alert.species}</td>
+                                <td>${(alert.confidence * 100).toFixed(1)}%</td>
+                                <td>${alert.risk_level || 'N/A'}</td>
+                            </tr>`;
+                    });
+                } else {
+                    alertsTable.innerHTML = `<tr><td colspan="5" style="text-align:center;">No recent alerts.</td></tr>`;
+                }
+                
+
+                
+                const chartResponse = await fetch('/api/chart-data');
+                const chartData = await chartResponse.json();
+
+                
+                const pieLabels = chartData.species_pie_chart.map(item => item.species);
+                const pieCounts = chartData.species_pie_chart.map(item => item.count);
+
+                if (!speciesPieChart) {
+                    const pieCtx = document.getElementById('speciesPieChart').getContext('2d');
+                    speciesPieChart = new Chart(pieCtx, {
+                        type: 'pie',
+                        data: { labels: pieLabels, datasets: [{ data: pieCounts, backgroundColor: ['#FF6384', '#36A2EB', '#FFCE56', '#4BC0C0', '#9966FF', '#FF9F40'] }] },
+                        options: { responsive: true, maintainAspectRatio: false }
+                    });
+                } else {
+                    speciesPieChart.data.labels = pieLabels;
+                    speciesPieChart.data.datasets[0].data = pieCounts;
+                    speciesPieChart.update();
+                }
+
+                
+                const barLabels = Array.from({ length: 24 }, (_, i) => i.toString().padStart(2, '0'));
+                const barCounts = Array(24).fill(0);
+                chartData.hourly_bar_chart.forEach(item => { barCounts[parseInt(item.hour)] = item.count; });
+                
+                if (!hourlyBarChart) {
+                    const barCtx = document.getElementById('hourlyBarChart').getContext('2d');
+                    hourlyBarChart = new Chart(barCtx, {
+                        type: 'bar',
+                        data: { labels: barLabels, datasets: [{ label: 'Detections per Hour', data: barCounts, backgroundColor: 'rgba(54, 162, 235, 0.6)' }] },
+                        options: { responsive: true, maintainAspectRatio: false, scales: { y: { beginAtZero: true } } }
+                    });
+                } else {
+                    hourlyBarChart.data.datasets[0].data = barCounts;
+                    hourlyBarChart.update();
+                }
+
+            } catch (error) { console.error("Failed to fetch and update data:", error); }
+        }
+
+        fetchAndUpdateData();
+        setInterval(fetchAndUpdateData, 15000);
+    });
+</script>
+{% endblock %}

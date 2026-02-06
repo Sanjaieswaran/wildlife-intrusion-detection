@@ -1,0 +1,20 @@
+To run this project, follow these steps:
+
+1. **Activate the virtual environment:**
+   Open a terminal and run the following command:
+   ```
+   .\venv\Scripts\activate
+   ```
+
+2. **Install the required dependencies:**
+   Once the virtual environment is activated, install the necessary packages using pip:
+   ```
+   pip install -r requirements.txt
+   ```
+
+3. **Run the application:**
+   After the dependencies are installed, you can start the application by running:
+   ```
+   python main.py
+   ```
+   This will start the wildlife detection system and the web dashboard. You can then access the dashboard in your web browser at the address specified in the `config.yaml` file (usually http://127.0.0.1:5000).
